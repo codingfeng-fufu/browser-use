@@ -15,10 +15,12 @@ import atexit
 import base64
 import codecs
 import contextlib
+import copy
 import functools
 import gzip
 import hashlib
 import hmac
+import http.client
 import inspect
 import io
 import json
@@ -33,6 +35,7 @@ import sysconfig
 import threading
 import time
 import traceback
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter
@@ -441,6 +444,38 @@ def _checked(fn, check_url):
 	return checked
 
 
+LOOPBACK = ('127.0.0.1', '[::1]')  # IPv4 first: most servers listen there only, and Windows takes two seconds to refuse
+
+
+class LoopbackNames(urllib.request.HTTPHandler):
+	"""Chrome resolves every *.localhost name to this machine; Windows' resolver answers only `localhost` itself, so there
+	http_get('http://app.localhost:8000/') failed with "getaddrinfo failed" while the page opened in the browser. Such a
+	request goes to the loopback addresses instead, and keeps its name in the Host header."""
+
+	def http_open(self, req):
+		url = urllib.parse.urlsplit(req.full_url)
+		host = url.hostname or ''
+		if host == 'localhost' or not host.endswith('.localhost') or req.host != url.netloc:
+			return super().http_open(req)  # as before; through a proxy the connection host is the proxy's
+		try:
+			port = url.port or 80
+		except ValueError:  # not a port number: urllib reports that as before
+			return super().http_open(req)
+
+		def at(address):  # the same request, addressed to one loopback address
+			other = copy.copy(req)
+			other.host = f'{address}:{port}'
+			return other
+
+		for address in LOOPBACK[:-1]:
+			try:
+				return self.do_open(http.client.HTTPConnection, at(address))
+			except urllib.error.URLError as e:
+				if not isinstance(e.reason, ConnectionRefusedError):
+					raise
+		return self.do_open(http.client.HTTPConnection, at(LOOPBACK[-1]))
+
+
 def redirect_checking_opener(check_url) -> urllib.request.OpenerDirector:
 	"""An opener that calls check_url on every redirect hop before following it."""
 
@@ -449,7 +484,7 @@ def redirect_checking_opener(check_url) -> urllib.request.OpenerDirector:
 			check_url(newurl)
 			return super().redirect_request(req, fp, code, msg, headers, newurl)
 
-	return urllib.request.build_opener(CheckedRedirects, TLSHandler)
+	return urllib.request.build_opener(CheckedRedirects, TLSHandler, LoopbackNames())
 
 
 def _check_redirects(check_url) -> None:

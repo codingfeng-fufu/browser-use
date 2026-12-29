@@ -812,6 +812,46 @@ def test_mcp_http_get_checks_every_redirect_and_stays_local(site, monkeypatch):
 	assert evil_hits() == []
 
 
+@pytest.mark.parametrize('address', ['127.0.0.1', '::1'])  # the server listens on this one loopback address only
+def test_http_get_reaches_a_subdomain_of_localhost_whose_name_the_resolver_does_not_know(address, monkeypatch):
+	"""Windows' resolver answers `localhost` but none of its subdomains, while Chrome, and so the agent's browser, treats
+	every *.localhost name as this machine: there http_get('http://allowed.localhost:8000/ok') failed with "[Errno 11001]
+	getaddrinfo failed". The request goes to the loopback addresses now and keeps the name in its Host header, on a
+	redirect hop too."""
+	import socket
+	import urllib.request
+
+	from browser_use.repl import worker
+
+	class V6(http.server.ThreadingHTTPServer):
+		address_family = socket.AF_INET6
+
+	try:
+		server = (V6 if ':' in address else http.server.ThreadingHTTPServer)((address, 0), Site)
+	except OSError:
+		pytest.skip(f'no {address} on this machine')
+	threading.Thread(target=server.serve_forever, daemon=True).start()
+	port = server.server_address[1]
+	base = f'http://allowed.localhost:{port}'
+
+	real = socket.getaddrinfo
+
+	def windows_resolver(host, *args, **kwargs):
+		if host.endswith('.localhost') and host != 'localhost':
+			raise socket.gaierror(11001, 'getaddrinfo failed')
+		return real(host, *args, **kwargs)
+
+	monkeypatch.setattr(socket, 'getaddrinfo', windows_resolver)
+	monkeypatch.setattr(urllib.request, '_opener', worker.redirect_checking_opener(lambda url: None))
+	Site.hits.clear()
+	try:
+		assert worker.http_get(base + '/ok') == '<title>allowed.localhost/ok</title>'
+		assert worker.http_get(base + '/redirect') == '<title>evil.localhost/redirected</title>'
+	finally:
+		server.shutdown()
+	assert Site.hits == ['allowed.localhost/ok', 'allowed.localhost/redirect', 'evil.localhost/redirected']
+
+
 async def test_guard_blocks_navigations_the_helpers_never_see(chrome, daemon, site, tmp_path):
 	"""Layer 2 (Guard): link clicks, redirects, target=_blank, window.open, meta refresh, JS location and a raw
 	Target.createTarget(url=...) never reach the disallowed host."""
