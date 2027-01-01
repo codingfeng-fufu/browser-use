@@ -852,6 +852,60 @@ def test_http_get_reaches_a_subdomain_of_localhost_whose_name_the_resolver_does_
 	assert Site.hits == ['allowed.localhost/ok', 'allowed.localhost/redirect', 'evil.localhost/redirected']
 
 
+@pytest.mark.parametrize('host', ['allowed.localhost', 'localhost', '127.0.0.1'])
+def test_http_get_does_not_send_a_loopback_address_to_the_proxy(host, monkeypatch):
+	"""With a proxy configured, http_get('http://localhost:8000/') went to it and brought back the proxy's own error,
+	while Chrome, which never sends a loopback address to a proxy, opened the page. A loopback address is connected to
+	directly; any other host still goes to the proxy."""
+	import socket
+	import urllib.error
+	import urllib.request
+
+	from browser_use.repl import worker
+
+	class Proxy(http.server.BaseHTTPRequestHandler):
+		hits: list[str] = []
+
+		def log_message(self, *args):
+			pass
+
+		def do_GET(self):
+			Proxy.hits.append(self.path)
+			self.send_response(502)
+			self.end_headers()
+			self.wfile.write(b'from the proxy')
+
+	server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Site)
+	proxy = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Proxy)
+	for s in (server, proxy):
+		threading.Thread(target=s.serve_forever, daemon=True).start()
+	port, proxy_port = server.server_address[1], proxy.server_address[1]
+
+	real = socket.getaddrinfo
+
+	def windows_resolver(h, *args, **kwargs):  # Windows' resolver has no *.localhost (Chrome's does)
+		if h.endswith('.localhost') and h != 'localhost':
+			raise socket.gaierror(11001, 'getaddrinfo failed')
+		return real(h, *args, **kwargs)
+
+	monkeypatch.setattr(socket, 'getaddrinfo', windows_resolver)
+	for name in ('NO_PROXY', 'no_proxy', 'http_proxy'):  # before HTTP_PROXY: on Windows delenv('http_proxy') removes it
+		monkeypatch.delenv(name, raising=False)
+	monkeypatch.setenv('HTTP_PROXY', f'http://127.0.0.1:{proxy_port}')
+	monkeypatch.setattr(urllib.request, '_opener', worker.redirect_checking_opener(lambda url: None))
+	Proxy.hits.clear()
+	Site.hits.clear()
+	try:
+		assert worker.http_get(f'http://{host}:{port}/ok') == f'<title>{host}/ok</title>'
+		with pytest.raises(urllib.error.HTTPError):  # 192.0.2.0/24 is reserved for examples; the proxy answers 502
+			worker.http_get(f'http://192.0.2.1:{port}/ok')
+	finally:
+		server.shutdown()
+		proxy.shutdown()
+	assert Proxy.hits == [f'http://192.0.2.1:{port}/ok']
+	assert Site.hits == [f'{host}/ok']
+
+
 async def test_guard_blocks_navigations_the_helpers_never_see(chrome, daemon, site, tmp_path):
 	"""Layer 2 (Guard): link clicks, redirects, target=_blank, window.open, meta refresh, JS location and a raw
 	Target.createTarget(url=...) never reach the disallowed host."""

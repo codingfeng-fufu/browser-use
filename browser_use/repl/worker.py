@@ -23,6 +23,7 @@ import hmac
 import http.client
 import inspect
 import io
+import ipaddress
 import json
 import os
 import pprint
@@ -476,6 +477,22 @@ class LoopbackNames(urllib.request.HTTPHandler):
 		return self.do_open(http.client.HTTPConnection, at(LOOPBACK[-1]))
 
 
+class LoopbackNotProxied(urllib.request.ProxyHandler):
+	"""Chrome never sends a loopback address to a proxy, so the page opened in the browser while http_get('http://localhost:8000/')
+	went to the system proxy and brought back its error (Windows' bypass lists name localhost and 127.*, rarely *.localhost).
+	Such a request is connected to directly; urllib's bypass list decides for every other host, as before."""
+
+	def proxy_open(self, req, proxy, scheme):
+		host = urllib.parse.urlsplit(req.full_url).hostname or ''
+		if host == 'localhost' or host.endswith('.localhost'):
+			return None  # not proxied: the next handler connects, as when the bypass list names the host
+		try:
+			loopback = ipaddress.ip_address(host).is_loopback
+		except ValueError:  # a name, not an address
+			loopback = False
+		return None if loopback else super().proxy_open(req, proxy, scheme)
+
+
 def redirect_checking_opener(check_url) -> urllib.request.OpenerDirector:
 	"""An opener that calls check_url on every redirect hop before following it."""
 
@@ -484,7 +501,7 @@ def redirect_checking_opener(check_url) -> urllib.request.OpenerDirector:
 			check_url(newurl)
 			return super().redirect_request(req, fp, code, msg, headers, newurl)
 
-	return urllib.request.build_opener(CheckedRedirects, TLSHandler, LoopbackNames())
+	return urllib.request.build_opener(CheckedRedirects, TLSHandler, LoopbackNames(), LoopbackNotProxied())
 
 
 def _check_redirects(check_url) -> None:
